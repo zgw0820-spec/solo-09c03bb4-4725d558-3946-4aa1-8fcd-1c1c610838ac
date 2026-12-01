@@ -72,6 +72,11 @@ def test_adjustment_validation_and_feasible_switch():
     neg = {"uplink1": -1, "uplink2": 32, "uplink3": 33}
     assert client.post("/api/adjustments", json=neg).status_code == 422
 
+    # 布尔值不能被悄悄当成 1
+    assert client.post(
+        "/api/adjustments", json={"uplink1": True, "uplink2": 32, "uplink3": 31}
+    ).status_code == 422
+
     r = client.post("/api/adjustments", json={"uplink1": 30, "uplink2": 20, "uplink3": 14})
     assert r.status_code == 200
     assert r.json()["applied"] is True

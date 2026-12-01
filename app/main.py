@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 from pathlib import Path
-from typing import Literal
+from typing import Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
@@ -13,13 +13,16 @@ from pydantic import BaseModel, Field, field_validator
 
 from .engine import (
     BUCKET_COUNT,
+    PACKET_MAX_BYTES,
+    PACKET_MIN_BYTES,
     UPLINKS,
     ECMPEngine,
     FlowNotFoundError,
+    InvalidPacketLengthError,
     make_flow_key,
 )
 
-app = FastAPI(title="ECMP 三上联调权演练", version="1.0.0")
+app = FastAPI(title="ECMP 三上联调权演练", version="1.1.0")
 engine = ECMPEngine()
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -42,6 +45,35 @@ class FiveTupleIn(BaseModel):
         return value
 
 
+class PacketFlowIn(FiveTupleIn):
+    """试发首包 / 续包。packet_length 留空则照常试流，不进入突发队列。"""
+
+    packet_length: Optional[int] = Field(
+        default=None,
+        ge=PACKET_MIN_BYTES,
+        le=PACKET_MAX_BYTES,
+        description=f"可选包长（{PACKET_MIN_BYTES}～{PACKET_MAX_BYTES} 字节），留空不进入队列",
+    )
+
+    @field_validator("packet_length", mode="before")
+    @classmethod
+    def _reject_bool(cls, value: Optional[int]) -> Optional[int]:
+        if isinstance(value, bool):
+            raise ValueError("包长必须是整数")
+        return value
+
+
+class AdvanceTimeIn(BaseModel):
+    ms: int = Field(ge=0, description="按毫秒推进仿真时钟")
+
+    @field_validator("ms", mode="before")
+    @classmethod
+    def _reject_bool(cls, value: int) -> int:
+        if isinstance(value, bool):
+            raise ValueError("推进毫秒数必须是非负整数")
+        return value
+
+
 class TargetsIn(BaseModel):
     uplink1: int = Field(ge=0)
     uplink2: int = Field(ge=0)
@@ -50,7 +82,7 @@ class TargetsIn(BaseModel):
     def as_dict(self) -> dict:
         return {"uplink1": self.uplink1, "uplink2": self.uplink2, "uplink3": self.uplink3}
 
-    @field_validator("*")
+    @field_validator("*", mode="before")
     @classmethod
     def _non_negative_int(cls, value: int) -> int:
         # Field(ge=0) 已保证非负；显式拒绝布尔等隐式整型
@@ -76,23 +108,32 @@ def get_state() -> dict:
 
 
 @app.post("/api/flows/first-packet")
-def first_packet(payload: FiveTupleIn) -> dict:
-    """试发首包：按现行表定桶定出口并钉住。"""
-    return engine.send_first_packet(_key_from_model(payload))
+def first_packet(payload: PacketFlowIn) -> dict:
+    """试发首包：按现行表定桶定出口并钉住；带包长则进入该出口 FIFO。"""
+    try:
+        return engine.send_first_packet(
+            _key_from_model(payload), payload.packet_length
+        )
+    except InvalidPacketLengthError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
 
 @app.post("/api/flows/continuation-packet")
-def continuation_packet(payload: FiveTupleIn) -> dict:
-    """试发续包：返回该流首包钉住的桶与出口。"""
+def continuation_packet(payload: PacketFlowIn) -> dict:
+    """试发续包：返回该流首包钉住的桶与出口；带包长则从钉住出口入队。"""
     try:
-        return engine.send_continuation_packet(_key_from_model(payload))
+        return engine.send_continuation_packet(
+            _key_from_model(payload), payload.packet_length
+        )
     except FlowNotFoundError:
         raise HTTPException(status_code=404, detail="该五元组没有活动流，请先发首包")
+    except InvalidPacketLengthError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
 
 @app.post("/api/flows/end")
 def end_flow(payload: FiveTupleIn) -> dict:
-    """结束指定五元组的活动流；可能触发等待中调整的自动重试。"""
+    """结束指定五元组的活动流；桶空出时可能触发等待中调整的自动重试。"""
     try:
         return engine.end_flow(_key_from_model(payload))
     except FlowNotFoundError:
@@ -117,6 +158,12 @@ def submit_adjustment(targets: TargetsIn) -> dict:
             detail=f"三个上联的目标桶数合计必须为 {BUCKET_COUNT}，当前为 {total}",
         )
     return engine.submit_adjustment(targets.as_dict())
+
+
+@app.post("/api/time/advance")
+def advance_time(payload: AdvanceTimeIn) -> dict:
+    """按毫秒推进仿真时钟，返回此时段内发完的包与切表时刻。"""
+    return engine.advance_time(payload.ms)
 
 
 @app.get("/api/uplinks")

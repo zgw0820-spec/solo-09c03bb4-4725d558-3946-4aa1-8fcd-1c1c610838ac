@@ -135,12 +135,28 @@
   .t { color: var(--muted); margin-right: 6px; }
   .tag-end { color: var(--danger); }
   .tag-applied { color: var(--ok); font-weight: 700; }
+  .tag-drop { color: var(--danger); font-weight: 700; }
+  .tag-finish { color: #1d4ed8; font-weight: 600; }
+  .tag-pkt { color: #1d4ed8; }
+  .queue-row { margin: 8px 0; }
+  .queue-head { display: flex; justify-content: space-between; font-size: 12.5px; margin-bottom: 3px; }
+  .bar { height: 8px; background: #eef0f3; border-radius: 999px; overflow: hidden; }
+  .bar > span { display: block; height: 100%; background: var(--u1); }
+  .bar.uplink2 > span { background: var(--u2); }
+  .bar.uplink3 > span { background: var(--u3); }
+  .bar.over > span { background: var(--danger); }
+  .clock { font-family: ui-monospace, Menlo, monospace; font-size: 16px; font-weight: 700; }
+  .time-controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: flex-end; margin-top: 8px; }
+  .time-controls > div { min-width: 130px; }
+  .status-pending { color: #b45309; font-weight: 600; }
+  .status-finished { color: var(--ok); font-weight: 600; }
+  .status-tail_dropped { color: var(--danger); font-weight: 700; }
 </style>
 </head>
 <body>
 <header>
   <h1>ECMP 三上联调权演练页</h1>
-  <p>64 个 ECMP 桶 · 五元组哈希定桶 · 仅迁移空桶 · 凑不齐则等待并在占用变化后自动重试</p>
+  <p>64 个 ECMP 桶 · 五元组哈希定桶 · 突发包按出口 FIFO 发送（每毫秒 100 字节 / 3000 字节容量）· 仅迁移空闲桶</p>
 </header>
 
 <main>
@@ -153,17 +169,34 @@
       <div><label>目的端口</label><input id="dst_port" type="number" min="0" max="65535" value="443" /></div>
       <div><label>协议号 (6=TCP)</label><input id="protocol" type="number" min="0" max="255" value="6" /></div>
     </div>
+    <label style="margin-top:10px">包长（1～1500 字节，可留空）</label>
+    <input id="packet_length" type="number" min="1" max="1500" step="1" placeholder="留空则照常试流，不进队列" style="max-width:280px" />
     <div>
       <button class="primary" onclick="postFlow('first-packet')">试发首包</button>
       <button class="secondary" onclick="postFlow('continuation-packet')">试发续包</button>
       <button class="danger" onclick="postFlow('end')">结束该流</button>
     </div>
-    <div class="hint">首包按<em>现行表</em>定桶并钉住出口；续包始终走首包出口，切表也不改变。</div>
+    <div class="hint">首包按<em>现行表</em>定桶并钉住出口；续包始终走首包出口，切表也不改变。<br>
+      填了包长的试包按钉住出口进入 FIFO，各出口每毫秒 100 字节、单包耗时向上取整；
+      未发完的包按整包计入该出口 3000 字节容量，放不下就尾丢。结束流后队列里的包仍从原出口发完。</div>
     <div id="flowMsg" class="msg"></div>
   </section>
 
   <section class="card">
-    <h2>② 设定三上联目标桶数（非负整数，合计 64）</h2>
+    <h2>② 仿真时钟：按毫秒推进</h2>
+    <p>当前仿真时刻：<span class="clock" id="simClock">t = 0 ms</span></p>
+    <div class="time-controls">
+      <div><label>推进毫秒</label><input id="advance_ms" type="number" min="0" value="10" /></div>
+      <button class="secondary" onclick="advanceTime()">快进</button>
+      <button class="secondary" onclick="stepTime()">+1 ms 分步</button>
+      <button class="secondary" onclick="refresh()">仅刷新页面</button>
+    </div>
+    <div class="hint">时间只由这里推进；没有新操作插入时，一次快进与逐毫秒分步走过同一时段，发完与切表时刻完全一致。</div>
+    <div id="timeMsg" class="msg"></div>
+  </section>
+
+  <section class="card">
+    <h2>③ 设定三上联目标桶数（非负整数，合计 64）</h2>
     <div class="grid3">
       <div><label>uplink1 目标桶数</label><input id="t1" type="number" min="0" value="30" /></div>
       <div><label>uplink2 目标桶数</label><input id="t2" type="number" min="0" value="20" /></div>
@@ -178,25 +211,42 @@
     <div id="dryResult"></div>
   </section>
 
-  <section class="card wide">
-    <h2>③ 当前等待中的调整</h2>
+  <section class="card">
+    <h2>④ 当前等待中的调整</h2>
     <div id="pendingBox"></div>
+    <p class="hint">有未发完包的桶同样算占用，不可迁移；同一时刻发完的包全部释放后才重试。</p>
   </section>
 
   <section class="card wide">
-    <h2>④ 当前桶表（64 桶；白框表示桶上有活动流）</h2>
+    <h2>⑤ 上联出口突发队列（3000 字节容量，每毫秒 100 字节）</h2>
+    <div id="queueBox"></div>
+  </section>
+
+  <section class="card wide">
+    <h2>⑥ 当前桶表（64 桶；白框表示桶上有活动流或未发完包）</h2>
     <div class="legend">
       <span><span class="dot u1"></span>uplink1</span>
       <span><span class="dot u2"></span>uplink2</span>
       <span><span class="dot u3"></span>uplink3</span>
-      <span><span class="dot busy"></span>有活动流（不可迁移）</span>
+      <span><span class="dot busy"></span>占用（不可迁移）</span>
     </div>
     <div id="countsLine" class="hint"></div>
     <div class="bucket-grid" id="bucketGrid"></div>
   </section>
 
   <section class="card wide">
-    <h2>⑤ 活动流（含试流选中的桶与出口）</h2>
+    <h2>⑦ 试包明细（入队 / 尾丢 / 发完的出口与时刻）</h2>
+    <div class="events" id="packetEvents" style="max-height:220px"></div>
+    <table style="margin-top:10px">
+      <thead>
+        <tr><th>#</th><th>五元组</th><th>桶</th><th>出口</th><th>包长</th><th>状态</th><th>入队</th><th>预计发完</th><th>发完 / 尾丢</th></tr>
+      </thead>
+      <tbody id="packetRows"></tbody>
+    </table>
+  </section>
+
+  <section class="card wide">
+    <h2>⑧ 活动流（含试流选中的桶与出口）</h2>
     <table>
       <thead>
         <tr><th>五元组</th><th>哈希桶</th><th>出口</th><th>包数</th><th>操作</th></tr>
@@ -206,7 +256,7 @@
   </section>
 
   <section class="card wide">
-    <h2>⑥ 事件日志</h2>
+    <h2>⑨ 事件日志（含切表时刻）</h2>
     <div class="events" id="eventLog"></div>
   </section>
 </main>
@@ -222,6 +272,19 @@ function tuplePayload() {
     dst_port: Number($("dst_port").value),
     protocol: Number($("protocol").value),
   };
+}
+
+function packetLengthPayload(base) {
+  const raw = $("packet_length").value.trim();
+  const payload = Object.assign({}, base);
+  if (raw !== "") {
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < 1 || n > 1500) {
+      throw new Error("包长必须是 1～1500 的整数；留空则照常试流");
+    }
+    payload.packet_length = n;
+  }
+  return payload;
 }
 
 function targetsPayload() {
@@ -255,15 +318,29 @@ function flowText(flow) {
   return `${flow.src_ip}:${flow.src_port} -> ${flow.dst_ip}:${flow.dst_port} (proto ${flow.protocol})`;
 }
 
+function renderPacket(packet) {
+  if (!packet) return "";
+  if (packet.status === "tail_dropped") {
+    return `\n\n试包 #${packet.packet_id}（${packet.length} 字节）t=${packet.dropped_at_ms}ms 在 ${packet.uplink} 尾丢（容量不足）`;
+  }
+  const seat = `\n\n试包 #${packet.packet_id}（${packet.length} 字节）进入 ${packet.uplink} 队列；` +
+    `t=${packet.start_at_ms}ms 开始发送，预计 t=${packet.finish_at_ms}ms 发完`;
+  return seat;
+}
+
 async function postFlow(action) {
   const msg = $("flowMsg");
   try {
-    const data = await api("/api/flows/" + action, tuplePayload());
+    const payload = action === "end"
+      ? tuplePayload()
+      : packetLengthPayload(tuplePayload());
+    const data = await api("/api/flows/" + action, payload);
     if (action === "end") {
       const f = data.ended_flow;
       show(msg, "ok",
         `已结束流 ${flowText(f)}\n原桶 ${f.bucket} / 出口 ${f.uplink}` +
-        (data.bucket_became_empty ? "\n该桶已变空" : "\n该桶仍有其他活动流") +
+        (data.bucket_became_empty ? "\n该桶已变空" :
+          `\n该桶仍有 ${data.unfinished_packets_in_bucket} 个未发完的包（队列照常发完后再释放占用）`) +
         (data.retry_result ? renderRetry(data.retry_result) : ""));
     } else {
       const f = data.flow;
@@ -273,6 +350,7 @@ async function postFlow(action) {
       show(msg, "ok",
         head +
         `${flowText(f)}\n哈希桶 = ${f.bucket}，出口 = ${f.uplink}，累计包数 = ${f.packets}` +
+        renderPacket(data.packet) +
         (data.retry_result ? renderRetry(data.retry_result) : ""));
     }
     refresh();
@@ -287,6 +365,34 @@ function renderRetry(r) {
     return `\n\n占用变化触发自动重试：份额已凑齐，已自动切表（迁移 ${r.migrations.length} 个空桶）`;
   }
   return `\n\n占用变化触发自动重试：仍凑不齐，维持现行表，总缺口 ${r.total_shortfall} 个可迁出空桶`;
+}
+
+async function advanceTime(ms) {
+  const msg = $("timeMsg");
+  try {
+    const n = ms === undefined ? Number($("advance_ms").value) : ms;
+    const data = await api("/api/time/advance", { ms: n });
+    show(msg, "ok",
+      `仿真时钟从 t=${data.from_ms}ms 推进到 t=${data.to_ms}ms；` +
+      `此时段内发完 ${data.completed_count} 个包` +
+      (data.completions.length
+        ? "：" + data.completions
+            .map((p) => `#${p.packet_id} ${p.uplink} t=${p.finish_at_ms}ms`)
+            .join("；")
+        : "") +
+      (data.applied_at_ms !== null
+        ? `\n等待中的调整已在 t=${data.applied_at_ms}ms 自动切表（迁移 ${data.retry_result.migrations.length} 个桶）`
+        : (data.retry_result
+            ? `\n占用变化后已复核等待调整：仍凑不齐，总缺口 ${data.retry_result.total_shortfall} 个空桶`
+            : "")) );
+    refresh();
+  } catch (err) {
+    show(msg, "err", err.message);
+  }
+}
+
+function stepTime() {
+  return advanceTime(1);
 }
 
 function sumTargets() {
@@ -382,20 +488,84 @@ function renderPending(state) {
   box.innerHTML = html;
 }
 
+function unixTime(ms) {
+  return new Date(ms * 1000).toLocaleTimeString("zh-CN", { hour12: false }) +
+    "." + String(new Date(ms * 1000).getMilliseconds()).padStart(3, "0");
+}
+
+function renderQueues(state) {
+  const box = $("queueBox");
+  const settings = state.packet_settings;
+  let html = "";
+  for (const q of state.queues) {
+    const pct = Math.min(100, (q.unfinished_bytes / q.capacity_bytes) * 100);
+    html += `<div class="queue-row">
+      <div class="queue-head">
+        <strong>${q.uplink}</strong>
+        <span>未发完 <strong>${q.unfinished_bytes}</strong> / ${q.capacity_bytes} 字节
+        ｜ 排队 ${q.unfinished_packets} 包
+        ｜ ${q.rate_bytes_per_ms} 字节/ms
+        ｜ 空闲时刻 ${q.next_free_at_ms === null ? "—" : "t=" + q.next_free_at_ms + "ms"}</span>
+      </div>
+      <div class="bar ${q.uplink}${q.unfinished_bytes > q.capacity_bytes ? " over" : ""}">
+        <span style="width:${pct}%"></span>
+      </div>
+    </div>`;
+  }
+  html += `<p class="hint">容量按未发完的整包字节计入（${settings.min_bytes}～${settings.max_bytes} 字节/包）；
+    单包耗时 = ⌈包长 / ${settings.rate_bytes_per_ms}⌉ 毫秒；放不下就尾丢。</p>`;
+  box.innerHTML = html;
+}
+
 function renderBuckets(state) {
   const grid = $("bucketGrid");
   grid.innerHTML = "";
   for (const b of state.buckets) {
     const div = document.createElement("div");
-    div.className = "bucket " + b.uplink + (b.active_flows > 0 ? " busy" : "");
+    div.className = "bucket " + b.uplink + (b.occupied ? " busy" : "");
     div.textContent = b.index;
-    div.title = `桶 ${b.index}｜出口 ${b.uplink}｜活动流 ${b.active_flows} 条` +
-      (b.active_flows > 0 ? "（占用，不可迁移）" : "（空桶，可迁移）");
+    div.title = `桶 ${b.index}｜出口 ${b.uplink}｜活动流 ${b.active_flows} 条｜未发完包 ${b.unfinished_packets} 个` +
+      (b.occupied ? "（占用，不可迁移）" : "（空闲，可迁移）");
     grid.appendChild(div);
   }
   const c = state.counts;
   $("countsLine").innerHTML =
     `现行份额：uplink1 = ${c.uplink1}，uplink2 = ${c.uplink2}，uplink3 = ${c.uplink3}（合计 64）`;
+}
+
+function renderPacketEvents(state) {
+  const box = $("packetEvents");
+  const labels = { enqueued: "入队", finished: "发完", tail_dropped: "尾丢" };
+  box.innerHTML = state.packet_events.map((e) => {
+    const cls = e.event === "tail_dropped" ? "tag-drop"
+      : (e.event === "finished" ? "tag-finish" : "");
+    return `<div><span class="t">t=${e.sim_ms}ms</span>` +
+      `<span class="${cls}">[${labels[e.event] || e.event}]</span> ` +
+      `#${e.packet_id} 桶 ${e.bucket} / ${e.uplink} / ${e.length} 字节</div>`;
+  }).join("") || '<div class="hint">暂无试包</div>';
+}
+
+function renderPackets(state) {
+  const tbody = $("packetRows");
+  if (state.packets.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="9" class="hint">暂无试包（发首包 / 续包时填写包长即可入队）</td></tr>';
+    return;
+  }
+  tbody.innerHTML = "";
+  for (const p of [...state.packets].reverse()) {
+    const tr = document.createElement("tr");
+    const when = p.status === "finished" ? `t=${p.finish_at_ms}ms`
+      : (p.status === "tail_dropped" ? `t=${p.dropped_at_ms}ms` : "—");
+    const statusText = { pending: "发送中", finished: "已发完", tail_dropped: "尾丢" }[p.status] || p.status;
+    tr.innerHTML = `<td>${p.packet_id}</td>
+      <td>${p.src_ip}:${p.src_port} → ${p.dst_ip}:${p.dst_port} / ${p.protocol}</td>
+      <td>${p.bucket}</td><td>${p.uplink}</td><td>${p.length}</td>
+      <td class="status-${p.status}">${statusText}</td>
+      <td>t=${p.enqueued_at_ms}ms</td>
+      <td>${p.finish_at_ms === null ? "—" : "t=" + p.finish_at_ms + "ms"}</td>
+      <td>${when}</td>`;
+    tbody.appendChild(tr);
+  }
 }
 
 function renderFlows(state) {
@@ -437,20 +607,27 @@ function renderEvents(state) {
   const box = $("eventLog");
   box.innerHTML = state.events.map((e) => {
     const d = new Date(e.time * 1000);
-    const hhmmss = d.toLocaleTimeString("zh-CN", { hour12: false }) +
-      "." + String(d.getMilliseconds()).padStart(3, "0");
+    const hhmmss = unixTime(e.time);
     let cls = "";
     if (e.type === "flow_ended") cls = "tag-end";
     if (e.type === "adjustment_applied") cls = "tag-applied";
-    return `<div><span class="t">${hhmmss}</span><span class="${cls}">[${e.type}]</span> ${e.message}</div>`;
+    if (e.type === "packet_tail_dropped") cls = "tag-drop";
+    const sim = e.sim_ms === undefined ? "" : `<span class="t">t=${e.sim_ms}ms</span>`;
+    const applied = e.type === "adjustment_applied" && e.detail && e.detail.at_ms !== undefined
+      ? ` <span class="tag-applied">（切表时刻 t=${e.detail.at_ms}ms）</span>` : "";
+    return `<div>${sim}<span class="t">${hhmmss}</span><span class="${cls}">[${e.type}]</span> ${e.message}${applied}</div>`;
   }).join("");
 }
 
 async function refresh() {
   try {
     const state = await fetch("/api/state").then((r) => r.json());
+    $("simClock").textContent = `t = ${state.sim_time_ms} ms`;
     renderPending(state);
+    renderQueues(state);
     renderBuckets(state);
+    renderPackets(state);
+    renderPacketEvents(state);
     renderFlows(state);
     renderEvents(state);
   } catch (err) {
